@@ -1,0 +1,128 @@
+import os
+import numpy as np
+import matplotlib.pyplot as plt
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import StandardScaler
+from sklearn.svm import SVR
+from sklearn.metrics import mean_squared_error, accuracy_score
+import rasterio
+
+def read_geotiff(file_path: str) -> np.ndarray:
+    with rasterio.open(file_path) as src:
+        arr = src.read(1).astype(np.float32)
+    return arr
+
+def stack_env_factors(env_factors: list[np.ndarray]) -> np.ndarray:
+    h, w = env_factors[0].shape
+    for i, f in enumerate(env_factors):
+        if f.shape != (h, w):
+            raise ValueError(f"Layer {i} shape {f.shape} != {(h, w)}")
+    X = np.stack(env_factors, axis=-1).astype(np.float32)
+    return X
+
+def standardize_channels(X: np.ndarray) -> np.ndarray:
+    Xs = X.copy()
+    H, W, C = Xs.shape
+    for c in range(C):
+        ch = Xs[..., c]
+        m = np.nanmean(ch)
+        s = np.nanstd(ch)
+        if not np.isfinite(s) or s == 0:
+            s = 1.0
+        ch = (ch - m) / s
+        Xs[..., c] = ch
+    return Xs
+
+def make_valid_mask(X: np.ndarray, y: np.ndarray) -> np.ndarray:
+    feat_ok = np.all(~np.isnan(X), axis=-1)
+    lab_ok = ~np.isnan(y)
+    return feat_ok & lab_ok
+
+def extract_samples(X: np.ndarray, y: np.ndarray, mask: np.ndarray, n_samples: int, seed: int = 42):
+    rng = np.random.default_rng(seed)
+    ys, xs = np.where(mask)
+    if len(ys) == 0:
+        raise ValueError("No valid pixels to sample.")
+    idx = rng.choice(len(ys), size=min(n_samples, len(ys)), replace=False)
+    ys = ys[idx]
+    xs = xs[idx]
+    X_samples = X[ys, xs, :]  # shape: (N, C)
+    y_samples = y[ys, xs]
+    return X_samples, y_samples
+
+if __name__ == "__main__":
+    # Paths to your files
+    env_factor_files = [
+    ]
+    disease_map_file = ..
+
+    # Load data
+    env_factors = [read_geotiff(p) for p in env_factor_files]
+    y = read_geotiff(disease_map_file)
+    y[y == 250] = 30  # Replace outlier if needed
+
+    # Fix shape mismatch (transpose if needed)
+    if y.shape != env_factors[0].shape:
+        if y.T.shape == env_factors[0].shape:
+            print(f"Transposing disease map from {y.shape} to {y.T.shape}")
+            y = y.T
+        else:
+            raise ValueError(f"Shape mismatch: Env={env_factors[0].shape}, Disease={y.shape}")
+
+    # Stack and preprocess
+    X = stack_env_factors(env_factors)
+    X = standardize_channels(X)
+    mask = make_valid_mask(X, y)
+
+    # Sampling
+    N_SAMPLES = 60000
+    Xs, ys = extract_samples(X, y, mask, n_samples=N_SAMPLES)
+
+    # Flatten for SVM
+    Xs_flat = Xs.reshape(Xs.shape[0], Xs.shape[-1])
+
+    # Train/test split
+    X_train, X_val, y_train, y_val = train_test_split(Xs_flat, ys, test_size=0.25, random_state=42)
+
+    # Standardize features
+    scaler = StandardScaler()
+    X_train = scaler.fit_transform(X_train)
+    X_val = scaler.transform(X_val)
+
+    # Train SVM
+    svr = SVR(kernel='rbf', C=10.0, epsilon=0.1)
+    svr.fit(X_train, y_train)
+
+    # Evaluation
+    y_val_pred = svr.predict(X_val)
+    mse = mean_squared_error(y_val, y_val_pred)
+    print(f"Validation MSE: {mse:.6f}")
+
+    thr = 0.5
+    acc = accuracy_score((y_val > thr).astype(int), (y_val_pred > thr).astype(int))
+    print(f"Validation accuracy @ {thr}: {acc:.4f}")
+
+    # Prediction over full map
+    X_full = X.reshape(-1, X.shape[-1])
+    X_full = scaler.transform(X_full)
+    y_pred_all = svr.predict(X_full)
+    y_pred_map = np.full(y.shape, np.nan, dtype=np.float32)
+    y_pred_map[mask] = y_pred_all[mask.flatten()]
+
+    # Normalize for visualization
+    ymin, ymax = np.nanmin(y), np.nanmax(y)
+    if ymax > ymin:
+        y_vis = (y_pred_map - ymin) / (ymax - ymin)
+    else:
+        y_vis = y_pred_map.copy()
+
+
+    plt.figure(figsize=(8, 6))
+    plt.imshow(y_vis, cmap=cmap)
+    plt.colorbar(label='Predicted Risk (normalized)')
+    plt.title('Predicted Risk Map (SVM)')
+    plt.tight_layout()
+    plt.savefig('Risk_map_svm.png', dpi=300)
+    plt.show()
+
+  
